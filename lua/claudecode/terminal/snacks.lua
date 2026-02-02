@@ -51,14 +51,31 @@ local function build_opts(config, env_table, focus)
   return {
     env = env_table,
     cwd = config.cwd,
-    start_insert = focus,
-    auto_insert = focus,
+    start_insert = false,
+    auto_insert = false,
     auto_close = false,
     win = vim.tbl_deep_extend("force", {
       position = config.split_side,
       width = config.split_width_percentage,
       height = 0,
       relative = "editor",
+      on_win = focus
+          and function(self)
+            -- Scroll to bottom so viewport shows latest terminal output.
+            local lc = vim.api.nvim_buf_line_count(self.buf)
+            if lc > 0 then
+              pcall(vim.api.nvim_win_set_cursor, self.win, { lc, 0 })
+            end
+            -- Defer startinsert: entering terminal mode during show() while
+            -- a pty resize is in flight causes the first character of Claude
+            -- CLI's placeholder text to leak as input.
+            vim.defer_fn(function()
+              if self:win_valid() and self:buf_valid() and vim.api.nvim_get_current_buf() == self.buf then
+                vim.cmd.startinsert()
+              end
+            end, 50)
+          end
+        or nil,
       keys = {
         claude_new_line = {
           "<S-CR>",
@@ -74,6 +91,100 @@ local function build_opts(config, env_table, focus)
       },
     } --[[@as snacks.win.Config]], config.snacks_win_opts or {}),
   } --[[@as snacks.terminal.Opts]]
+end
+
+---Patch a floating terminal to hide/show via nvim_win_set_config instead of
+---destroying and recreating the window. Destroying the window sends SIGWINCH
+---to the pty, which makes Claude CLI re-render its TUI. That re-render during
+---window creation causes two bugs:
+---  1. "T" character leak — the first char of placeholder text leaks as input
+---  2. Viewport climbing — cursor drifts up one row per toggle cycle
+---
+---Using {hide=true/false} keeps the window alive (invisible), so no pty resize
+---occurs. Requires Neovim >= 0.10 for the hide window config field.
+---@param term_instance table The Snacks terminal instance to patch
+local function patch_floating_toggle(term_instance)
+  if vim.fn.has("nvim-0.10") ~= 1 then
+    return
+  end
+
+  if not term_instance.win or not vim.api.nvim_win_is_valid(term_instance.win) then
+    return
+  end
+
+  local win_config = vim.api.nvim_win_get_config(term_instance.win)
+  if not win_config.relative or win_config.relative == "" then
+    return -- not a floating window, no patch needed
+  end
+
+  local logger = require("claudecode.logger")
+  logger.debug("terminal", "Patching floating terminal for hide-based toggle")
+
+  local orig_win_valid = term_instance.win_valid
+  local orig_hide = term_instance.hide
+  local orig_show = term_instance.show
+
+  --- Check whether the floating window exists but is config-hidden.
+  local function is_hidden()
+    if not term_instance.win or not vim.api.nvim_win_is_valid(term_instance.win) then
+      return false
+    end
+    local cfg = vim.api.nvim_win_get_config(term_instance.win)
+    return cfg.hide == true
+  end
+
+  -- A config-hidden window should be treated as "not valid" so that the
+  -- existing toggle logic takes the "terminal not visible" branch.
+  function term_instance:win_valid()
+    if is_hidden() then
+      return false
+    end
+    return orig_win_valid(self)
+  end
+
+  --- Hide or show the backdrop window that Snacks places behind the float.
+  local function set_backdrop_hidden(self, hidden)
+    if self.backdrop and self.backdrop.win and vim.api.nvim_win_is_valid(self.backdrop.win) then
+      vim.api.nvim_win_set_config(self.backdrop.win, { hide = hidden })
+    end
+  end
+
+  function term_instance:hide()
+    if self.win and vim.api.nvim_win_is_valid(self.win) and not is_hidden() then
+      logger.debug("terminal", "Float: hiding window via config")
+      set_backdrop_hidden(self, true)
+      vim.api.nvim_win_set_config(self.win, { hide = true })
+      -- Neovim auto-focuses another window when the current one is hidden;
+      -- fall back to wincmd if that did not happen.
+      if vim.api.nvim_get_current_win() == self.win then
+        pcall(vim.cmd, "wincmd p")
+      end
+      return self
+    end
+    return orig_hide(self)
+  end
+
+  function term_instance:show()
+    if is_hidden() then
+      logger.debug("terminal", "Float: showing window via config")
+      vim.api.nvim_win_set_config(self.win, { hide = false })
+      set_backdrop_hidden(self, false)
+      self:focus()
+      vim.cmd.startinsert()
+      return self
+    end
+    -- Window was truly closed (not just hidden) — fall back to Snacks' show
+    -- which recreates the window.
+    return orig_show(self)
+  end
+
+  function term_instance:toggle()
+    if self.win and vim.api.nvim_win_is_valid(self.win) and not is_hidden() then
+      return self:hide()
+    else
+      return self:show()
+    end
+  end
 end
 
 function M.setup()
@@ -94,34 +205,18 @@ function M.open(cmd_string, env_table, config, focus)
   focus = utils.normalize_focus(focus)
 
   if terminal and terminal:buf_valid() then
-    -- Check if terminal exists but is hidden (no window)
-    if not terminal.win or not vim.api.nvim_win_is_valid(terminal.win) then
-      -- Terminal is hidden, show it using snacks toggle
+    if not terminal:win_valid() then
+      -- Terminal is hidden, show it
       terminal:toggle()
-      if focus then
+      if focus and terminal:win_valid() then
         terminal:focus()
-        local term_buf_id = terminal.buf
-        if term_buf_id and vim.api.nvim_buf_get_option(term_buf_id, "buftype") == "terminal" then
-          if terminal.win and vim.api.nvim_win_is_valid(terminal.win) then
-            vim.api.nvim_win_call(terminal.win, function()
-              vim.cmd("startinsert")
-            end)
-          end
-        end
+        vim.cmd.startinsert()
       end
     else
       -- Terminal is already visible
       if focus then
         terminal:focus()
-        local term_buf_id = terminal.buf
-        if term_buf_id and vim.api.nvim_buf_get_option(term_buf_id, "buftype") == "terminal" then
-          -- Check if window is valid before calling nvim_win_call
-          if terminal.win and vim.api.nvim_win_is_valid(terminal.win) then
-            vim.api.nvim_win_call(terminal.win, function()
-              vim.cmd("startinsert")
-            end)
-          end
-        end
+        vim.cmd.startinsert()
       end
     end
     return
@@ -131,6 +226,7 @@ function M.open(cmd_string, env_table, config, focus)
   local term_instance = Snacks.terminal.open(cmd_string, opts)
   if term_instance and term_instance:buf_valid() then
     setup_terminal_events(term_instance, config)
+    patch_floating_toggle(term_instance)
     terminal = term_instance
   else
     terminal = nil
